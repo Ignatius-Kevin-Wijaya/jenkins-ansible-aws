@@ -164,10 +164,11 @@ credit_specification {
 
 ```mermaid
 flowchart LR
-  A["pollSCM H/5"] --> B["checkout apps/api"]
-  B --> C["go vet + go test"]
-  C --> D["docker build"]
-  D --> E["Trivy<br/>HIGH/CRITICAL = gagal"]
+  A["pollSCM H/5"] --> B["checkout repo ini"]
+  B --> C["docker build --target test<br/>ruff · pytest"]
+  C --> D["docker build<br/>image akhir"]
+  D --> S["smoke test<br/>GET /health"]
+  S --> E["Trivy<br/>HIGH/CRITICAL = gagal"]
   E --> F{"tag sudah<br/>ada di ECR?"}
   F -->|tidak| G["push ke ECR"]
   F -->|ya| H["pakai digest lama"]
@@ -182,6 +183,40 @@ flowchart LR
 | Tag = `git-<sha12>` | Tag ECR immutable: push ulang commit yang sama akan gagal |
 | Jangan pakai `BUILD_NUMBER` di tag | Nomor build mulai dari 1 lagi setelah rebuild drill |
 | Push lewat credential helper `ecr-login` | Pakai role instance, tanpa key |
+| Test jalan di stage `test` Dockerfile | Base image test = base image rilis. Agent tidak butuh Python sendiri |
+| Trivy pakai `--ignore-unfixed` | CVE tanpa perbaikan di Debian tidak memblokir build |
+| Trivy satu-satunya gate CVE | Trivy juga membaca paket pip. Kalau `pip-audit` ditaruh di stage test, build berhenti sebelum Trivy |
+| Build hanya kalau `app/` berubah | `when { changeset 'app/**' }`. Commit Ansible tidak membuat image baru |
+
+**Service:** `shipping-rate-service` (Python, FastAPI), disalin dari repo tesis. Port `8006`.
+
+| Bagian | Nilai |
+|---|---|
+| Asal | `k8s-autoscaling-hpa-vs-keda/backend/services/shipping-rate-service`, tag `v2.0.0` (`75bef0490f27`) 🔎 sama dengan `HEAD` |
+| Lisensi asal | Apache-2.0, milik sendiri. Tulis asal + SHA di `app/README.md` |
+| Base image | `python:3.11-slim@sha256:b7a9e5f6…` (dipin digest) |
+| Test | 4 file pytest. Butuh `pytest` + `pytest-asyncio` di `requirements-dev.txt` |
+| Library lama | `fastapi==0.109.0`, `starlette==0.35.1`, `python-multipart==0.0.6` |
+
+```dockerfile
+FROM python:3.11-slim@sha256:<digest> AS base
+WORKDIR /app
+COPY requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
+
+FROM base AS test
+COPY requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt
+COPY . .
+RUN ruff check . && pytest -q
+
+FROM base AS final
+COPY . .
+RUN addgroup --system --gid 1001 appgroup && \
+    adduser --system --uid 1001 --ingroup appgroup appuser
+USER appuser
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8006"]
+```
 
 ---
 
@@ -189,6 +224,7 @@ flowchart LR
 
 ```text
 jenkins-ansible-aws/
+├── app/shipping-rate-service/  # salinan dari repo tesis (Python)
 ├── terraform/
 │   ├── modules/vpc/            # dipakai C2 lewat git source + tag
 │   ├── stacks/base/            # awet: ECR, bucket file SSM, wadah secret
@@ -211,7 +247,7 @@ jenkins-ansible-aws/
 │   ├── casc/jenkins.yaml
 │   ├── plugins.txt             # versi dipin
 │   ├── shared-library/vars/
-│   └── pipelines/go-api.Jenkinsfile
+│   └── pipelines/shipping-rate.Jenkinsfile
 ├── docs/
 │   ├── adr/
 │   ├── runbooks/
@@ -241,21 +277,37 @@ jenkins-ansible-aws/
 | Push ECR pakai role instance | Tanpa AWS key tersimpan |
 | Hand-off GitOps di C2 | Argo CD baru ada di EKS bulan Maret |
 
+### Diputuskan 21 Des 2026
+
+| # | Keputusan | Alasan singkat |
+|---|---|---|
+| D1 | Service = Python `shipping-rate-service`, disalin ke `app/` | Python bahasa utama sejak first-job plan v1.14 (9 Des). Go baru setelah kerja (tier 3). Repo tesis punya DOI, jadi tidak diubah |
+| D6 | Test = pytest yang sudah ada. Library dinaikkan di salinan | Test sudah ada. Library lama jadi latihan gate Trivy: merah dulu, lalu hijau |
+
+Go tetap dikerjakan di C1 (Go API + OpenTelemetry), sesuai roadmap §10.
+
 ### Terbuka ❓
 
 Default dipakai kalau tidak diubah.
 
 | # | Pertanyaan | Default | Alternatif | Final paling lambat |
 |---|---|---|---|---|
-| D1 | Sumber Go service | Build `apps/api` dari `gitops-k8s-platform`; Jenkinsfile + shared lib di repo ini | Salin service ke repo ini (jadi dobel) | W3 |
 | D2 | Cara agent tersambung | SSH launcher dalam VPC. Yang pindah hanya public key | Inbound agent WebSocket: agent tanpa port, tapi secret agent harus dikirim | P1 (role agent) |
 | D3 | State Terraform | Lokal, 2 stack (base + session) | S3 backend + lockfile (dibangun di C2) | W2 |
 | D4 | Tes task `no_container` | Di EC2 saat W2 | Multipass. Windows 11 Home tidak punya Hyper-V, jadi butuh VirtualBox 🔎 | P1 |
 | D5 | Tujuan alert | UI Alertmanager lewat port-forward + screenshot | Webhook Discord/Slack (secret tambahan) | W4 |
-| D6 | Unit test Go | PR kecil ke `gitops-k8s-platform`: 1-2 test handler + naikkan Go 1.22 | Tunggu C1; stage test kosong | W3 |
 | D7 | Region | `us-east-1` (harga di plan) | `ap-southeast-1` (lebih mahal) | W2 |
+| D8 | Versi Python | Tetap 3.11 (sama dengan tesis; EOL Okt 2027 🔎) | 3.12 atau 3.13 | P3 |
 
-**Catatan D6:** `apps/api` masih `go 1.22` dan `FROM golang:1.22` tanpa digest. Go 1.22 sudah lewat masa dukungan. Trivy kemungkinan besar menandai CVE stdlib, jadi gate merah sejak run pertama 🔎.
+**Catatan D6:** OSV (21 Des) menemukan advisory pada `constraints.txt` tesis:
+
+| Paket | Advisory |
+|---|---:|
+| `python-multipart==0.0.6` | 9 GHSA |
+| `starlette==0.35.1` | 7 GHSA |
+| `fastapi==0.109.0` | 1 (PYSEC-2024-38) |
+
+9 paket lain yang dicek bersih; 14 paket belum dicek. Run pertama hampir pasti merah. Tingkat severity di Trivy belum dicek 🔎.
 
 ### ADR yang ditulis
 
@@ -282,7 +334,8 @@ Dicek 21 Des 2026.
 | Terraform | Hanya di Windows | Pasang di WSL: satu toolchain |
 | tflint | Belum ada | |
 | ansible-core, ansible-lint, Molecule | Belum ada | Lewat venv, lihat di bawah ✅ |
-| Go | Belum ada | Opsional, untuk test lokal |
+| Python untuk service | Tidak perlu | Test jalan di container (`docker build --target test`) |
+| Trivy | Belum ada | Untuk cek image lokal sebelum P3 |
 | Docker 29.9.2 | Ada | Biarkan `wsl.exe -e sleep` jalan, agar distro tidak mati |
 | Python 3.12.3 | Ada | |
 
@@ -405,7 +458,7 @@ platforms:
 
 - [ ] `modules/vpc`: input CIDR, AZ, tag subnet; 1 NAT; S3 gateway endpoint; output ID subnet
 - [ ] `stacks/base`:
-  - ECR repo `go-api`: immutable tags, lifecycle simpan 20 image terakhir
+  - ECR repo `shipping-rate-service`: immutable tags, lifecycle simpan 20 image terakhir
   - Bucket file SSM: versioning **mati** ✅, enkripsi, blokir akses publik, objek kedaluwarsa 1 hari
   - Wadah secret `jenkins-admin-password` tanpa nilai. Nilai diisi sendiri lewat CLI
   - Nama tanpa `/`: aturan nama credential Jenkins hanya `[a-zA-Z0-9_.-]` ✅
@@ -516,17 +569,28 @@ Pasang dengan `jenkins-plugin-cli` sebelum start pertama 🔎.
 
 ```groovy
 @Library('project-d') _
-goImagePipeline(
-  repo:    'https://github.com/Ignatius-Kevin-Wijaya/gitops-k8s-platform.git',
-  dir:     'apps/api',
-  ecrRepo: '<akun>.dkr.ecr.us-east-1.amazonaws.com/go-api'
+imagePipeline(
+  dir:        'app/shipping-rate-service',
+  ecrRepo:    '<akun>.dkr.ecr.us-east-1.amazonaws.com/shipping-rate-service',
+  port:       8006,
+  healthPath: '/health'
 )
 ```
+
+**Service Python (lokal dulu, $0)**
+
+| Langkah | Isi | Hasil yang diharapkan |
+|---|---|---|
+| 1 | Salin service dari tag `v2.0.0` apa adanya; catat SHA asal | Commit terpisah, mudah dibandingkan |
+| 2 | Tambah stage `test` + `requirements-dev.txt` (`ruff`, `pytest`, `pytest-asyncio`, dipin) | `docker build --target test` hijau di WSL |
+| 3 | `trivy image` lokal pada image lama | Merah: bukti awal untuk gate |
+| 4 | Run Jenkins pertama dengan library lama | Gate Trivy merah (screenshot) |
+| 5 | Naikkan `fastapi`, `starlette`, `python-multipart`; perbarui `constraints.txt` | pytest tetap hijau |
+| 6 | Run Jenkins kedua | Gate Trivy hijau (screenshot) |
 
 **Lainnya**
 
 - [ ] Agent: `credHelpers` → `ecr-login` di `~/.docker/config.json` user `jenkins`
-- [ ] PR kecil ke `gitops-k8s-platform` (D6): Go versi didukung, base image dipin digest, 1-2 unit test
 - [ ] Token Git untuk C2 di Secrets Manager dengan tag `jenkins:credentials:type` ✅ (boleh ditunda ke C2)
 - [ ] Tag **`v0.1.0`** = versi minimum yang layak di-pin. Module VPC sudah bisa dipakai C
 
@@ -694,6 +758,7 @@ Kalau Januari penuh: D geser ke Februari, C mundur satu bulan.
 | Docker mengubah aturan firewall | Rule host terlewati | Agent tidak publish port; catat di ADR |
 | Plugin Jenkins berubah versi | Rebuild beda hasil | `plugins.txt` dipin, update sengaja |
 | Molecule + systemd rewel di WSL/CI | P1 molor | Image systemd yang dipin; tes di EC2 sebagai cadangan |
+| Default `INTERNAL_GATEWAY_SECRET` di `app/main.py` salinan | Nilai `dev_secret_gateway_key` dikenal publik | Di salinan: wajib dari env, tanpa default. Penting sebelum C deploy |
 | Secret di Secrets Manager dihapus | Nama terkunci 7-30 hari | Secret di stack base, tidak dihapus tiap sesi |
 | Gelombang interview pertengahan Jan | Waktu habis | Urutan potong §11 |
 
@@ -703,7 +768,7 @@ Kalau Januari penuh: D geser ke Februari, C mundur satu bulan.
 
 | Pemakai | Ambil apa | Kapan |
 |---|---|---|
-| C2 | Module VPC (git source + tag), repo ECR, pipeline Jenkins + PR bump digest | Mar 2027 |
+| C2 | Module VPC (git source + tag), repo ECR `shipping-rate-service`, pipeline Jenkins + PR bump digest | Mar 2027 |
 | E (opsional) | Host D untuk Fluent Bit → OpenSearch | Jul 2027 |
 | Latihan CKA (opsional, bayar) | Terraform D + role Ansible `kubeadm` | Des 2027 – Mar 2028 |
 
@@ -762,6 +827,8 @@ Kotak "GitOps hand-off" (§9 Jenkins) baru dicentang di C2.
 | Kenapa `pollSCM`? | Tidak ada inbound; trade-off: telat sampai 5 menit |
 | Apa yang tidak kembali saat rebuild? | Riwayat build dan workspace |
 | Kenapa tag `git-<sha>`? | Tag immutable; nomor build reset setelah rebuild |
+| Kenapa test di dalam Docker build? | Python yang dites sama dengan yang dirilis; agent tidak butuh toolchain Python |
+| Kenapa Python, bukan Go? | Fokus D adalah Jenkins dan Ansible. Python bahasa utama saya; Go dikerjakan di C |
 
 **Cerita STAR:** game day. Fault → cara tahu → perbaikan → pencegahan → angka.
 
@@ -781,6 +848,13 @@ Dicek 21 Des 2026:
 - [Jenkins plugin: AWS Secrets Manager SecretSource](https://plugins.jenkins.io/aws-secrets-manager-secret-source/)
 - [Jenkins plugin: AWS Secrets Manager Credentials Provider](https://plugins.jenkins.io/aws-secrets-manager-credentials-provider/)
 - [EC2: ubah opsi IMDS (hop limit)](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/configuring-IMDS-existing-instances.html)
+- [OSV API](https://google.github.io/osv.dev/api/): advisory untuk `constraints.txt` service (query batch, 21 Des)
+- [Repo tesis: `shipping-rate-service`](https://github.com/Ignatius-Kevin-Wijaya/k8s-autoscaling-hpa-vs-keda/tree/v2.0.0/backend/services/shipping-rate-service): asal salinan
+
+Dari roadmap:
+
+- `plans/first-job-plan.md` v1.14: Python bahasa utama; Go tier 3, "not needed now" (alasan D1)
+- `plans/devops-sre-portfolio-plan.md` §10: Go API + OpenTelemetry di C1
 
 Dari roadmap §17 D:
 
